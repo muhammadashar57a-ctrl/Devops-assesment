@@ -159,12 +159,34 @@ def ingest(paths, db, max_workers=MAX_WORKERS):
     return [results[path] for path in paths]
 
 
+SUMMARY_SQL = """
+SELECT COUNT(*),
+       COALESCE(SUM(status = 'INFO'), 0),
+       COALESCE(SUM(status = 'ERROR'), 0),
+       COALESCE(SUM(status = 'TIMEOUT'), 0)
+FROM records
+"""
+
+
+def get_summary(db):
+    """Counts of unique stored records. Uses a fresh connection, so it is safe per request thread."""
+    with closing(connect(db)) as conn:
+        conn.execute('PRAGMA query_only = ON')
+        total, info, errors, timeouts = conn.execute(SUMMARY_SQL).fetchone()
+    return {'total': int(total), 'info': int(info), 'errors': int(errors), 'timeouts': int(timeouts)}
+
+
 def create_app(db):
     app = Flask(__name__)
+    app.config['DB_PATH'] = str(db)
 
     @app.get('/summary')
     def summary():
-        return jsonify(total=0, info=0, errors=0, timeouts=0)  # TODO
+        try:
+            return jsonify(get_summary(app.config['DB_PATH']))
+        except sqlite3.Error as exc:
+            logger.error('Summary query failed for %s: %s', app.config['DB_PATH'], exc)
+            return jsonify(error='database unavailable'), 503
 
     return app
 
