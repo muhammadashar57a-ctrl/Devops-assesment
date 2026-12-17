@@ -3,6 +3,7 @@ import argparse
 import glob
 import logging
 import sqlite3
+import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from dataclasses import dataclass
@@ -191,27 +192,58 @@ def create_app(db):
     return app
 
 
-def main():
+def expand_paths(args):
+    """Expand directories (*.log inside) and glob patterns, which Windows shells do not expand.
+
+    Plain paths are passed through even if missing, so they are reported as failures.
+    Duplicates are removed, preserving order.
+    """
+    paths = []
+    for arg in args:
+        if Path(arg).is_dir():
+            matches = sorted(str(f) for f in Path(arg).glob('*.log'))
+            if not matches:
+                logger.warning('No *.log files in directory %s', arg)
+            paths.extend(matches)
+        elif glob.has_magic(arg):
+            matches = sorted(glob.glob(arg))
+            if not matches:
+                logger.warning('Pattern %s matched no files', arg)
+            paths.extend(matches)
+        else:
+            paths.append(arg)
+    return list(dict.fromkeys(paths))
+
+
+def main(argv=None):
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s [%(threadName)s] %(message)s')
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description='Ingest pipe-delimited log files into SQLite and serve a summary.')
     parser.add_argument('command', choices=['ingest', 'serve'])
-    parser.add_argument('--db', default='results.db')
-    parser.add_argument('paths', nargs='*')
-    args = parser.parse_intermixed_args()
-    if args.command == 'ingest':
-        paths = []
-        for p in args.paths or ['logs']:
-            if Path(p).is_dir():
-                paths.extend(sorted(str(f) for f in Path(p).glob('*.log')))
-            elif glob.has_magic(p):
-                paths.extend(sorted(glob.glob(p)))
-            else:
-                paths.append(p)
-        ingest(paths, args.db)
-    else:
+    parser.add_argument('--db', default='results.db', help='SQLite database path (default: results.db)')
+    parser.add_argument('--host', default='127.0.0.1', help='serve: bind address (default: 127.0.0.1)')
+    parser.add_argument('--port', type=int, default=8000, help='serve: port (default: 8000)')
+    parser.add_argument('paths', nargs='*', help='ingest: files, directories or glob patterns (default: logs)')
+    args = parser.parse_intermixed_args(argv)
+
+    if args.command == 'serve':
         init_db(args.db)
-        create_app(args.db).run(host='127.0.0.1', port=8000)
+        create_app(args.db).run(host=args.host, port=args.port)
+        return 0
+
+    paths = expand_paths(args.paths or ['logs'])
+    if not paths:
+        logger.error('No log files to ingest')
+        return 1
+    results = ingest(paths, args.db)
+    failed = [r for r in results if not r.ok]
+    logger.info('Ingest complete: %d file(s), %d failed; %d inserted, %d duplicate(s) skipped, %d malformed skipped',
+                len(results), len(failed), sum(r.inserted for r in results),
+                sum(r.duplicates for r in results), sum(r.malformed for r in results))
+    for r in failed:
+        logger.error('  failed: %s (%s)', r.path, r.error)
+    # Non-zero exit when any file failed, so scripts/CI notice partial ingestion.
+    return 1 if failed else 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
