@@ -161,7 +161,7 @@ def test_concurrent_processes_against_same_database(tmp_path, db):
         write(log_dir / f'f{n}.log', ''.join(f'{i:03} | ERROR | m{i}\n' for i in range(100)))
 
     cmd = [sys.executable, str(REPO_ROOT / 'app.py'), 'ingest', '--db', db, str(log_dir)]
-    app.init_db(db)  # avoid racing on first-time schema creation (see README limitations)
+    # Deliberately no init_db() first: the processes also race to create the schema.
     procs = [subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) for _ in range(4)]
     for proc in procs:
         _, stderr = proc.communicate(timeout=60)
