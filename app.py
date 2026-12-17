@@ -5,7 +5,9 @@ import logging
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 from flask import Flask, jsonify
 
@@ -21,10 +23,42 @@ def connect(db):
     return sqlite3.connect(db, timeout=DB_TIMEOUT_SECONDS)
 
 
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS records (
+    id      TEXT PRIMARY KEY NOT NULL,
+    status  TEXT NOT NULL CHECK (status IN ('INFO', 'ERROR', 'TIMEOUT')),
+    message TEXT NOT NULL
+)
+"""
+
+
+def _has_primary_key(conn):
+    columns = conn.execute('PRAGMA table_info(records)').fetchall()
+    return any(name == 'id' and pk for _cid, name, _type, _notnull, _default, pk in columns)
+
+
 def init_db(db):
+    """Create the schema, upgrading a table created by the original starter (which had no key)."""
     # `with conn` only commits/rolls back; `closing` actually releases the connection.
-    with closing(connect(db)) as conn, conn:
-        conn.execute('CREATE TABLE IF NOT EXISTS records (id TEXT, status TEXT, message TEXT)')
+    with closing(connect(db)) as conn:
+        # WAL lets the API read while an ingest is writing. Must run outside a transaction.
+        conn.execute('PRAGMA journal_mode=WAL')
+        with conn:
+            table_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'records'").fetchone()
+            if table_exists and not _has_primary_key(conn):
+                logger.warning('Upgrading legacy records table in %s (adding primary key on id)', db)
+                conn.execute('ALTER TABLE records RENAME TO records_legacy')
+                conn.execute(SCHEMA)
+                # OR IGNORE drops duplicate and invalid legacy rows (PK, NOT NULL and CHECK violations).
+                conn.execute("""
+                    INSERT OR IGNORE INTO records (id, status, message)
+                    SELECT trim(id), trim(status), trim(message) FROM records_legacy
+                    WHERE trim(id) <> '' AND trim(message) <> ''
+                """)
+                conn.execute('DROP TABLE records_legacy')
+            else:
+                conn.execute(SCHEMA)
 
 
 class MalformedRecord(ValueError):
@@ -71,33 +105,58 @@ def read_records(path):
     return records, malformed
 
 
+@dataclass
+class FileResult:
+    path: str
+    inserted: int = 0
+    duplicates: int = 0
+    malformed: int = 0
+    error: Optional[str] = None
+
+    @property
+    def ok(self):
+        return self.error is None
+
+
 def process_file(path, db):
-    """Ingest one file using its own connection. Never raises: failures are logged and returned."""
+    """Ingest one file using its own connection. Never raises: failures are logged and returned.
+
+    Each file is written in a single transaction, so a file is stored completely or not at all.
+    """
+    result = FileResult(str(path))
     try:
         # Parse first (concurrently, outside any lock), then write in one short transaction.
-        records, _malformed = read_records(path)
+        records, result.malformed = read_records(path)
         with closing(connect(db)) as conn, conn:
-            conn.executemany('INSERT INTO records VALUES (?, ?, ?)', records)
-        return True
+            # The primary key makes INSERT OR IGNORE atomic deduplication: safe across threads,
+            # processes and reruns against the same database.
+            cursor = conn.executemany(
+                'INSERT OR IGNORE INTO records (id, status, message) VALUES (?, ?, ?)', records)
+            result.inserted = max(cursor.rowcount, 0)
+            result.duplicates = len(records) - result.inserted
     except (OSError, UnicodeDecodeError, sqlite3.Error) as exc:
-        logger.error('Failed to process %s: %s', path, exc)
-        return False
+        result.inserted = result.duplicates = 0
+        result.error = f'{type(exc).__name__}: {exc}'
+        logger.error('Failed to process %s: %s', path, result.error)
+    return result
 
 
-def ingest(paths, db):
+def ingest(paths, db, max_workers=MAX_WORKERS):
+    """Ingest files concurrently (at most MAX_WORKERS threads). Returns FileResults in input order."""
     init_db(db)
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+    paths = [str(p) for p in paths]
+    results = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, MAX_WORKERS))) as pool:
         # Submit everything first so files run concurrently; one failure cannot stop the others.
         futures = {pool.submit(process_file, path, db): path for path in paths}
-        results = {}
         for future in as_completed(futures):
             path = futures[future]
             try:
                 results[path] = future.result()
-            except Exception:  # defensive: process_file is not expected to raise
+            except Exception as exc:  # defensive: process_file is not expected to raise
                 logger.exception('Unexpected error processing %s', path)
-                results[path] = False
-    return results
+                results[path] = FileResult(path, error=f'{type(exc).__name__}: {exc}')
+    return [results[path] for path in paths]
 
 
 def create_app(db):
