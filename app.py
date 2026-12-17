@@ -13,6 +13,7 @@ logger = logging.getLogger('log_ingest')
 
 MAX_WORKERS = 5
 DB_TIMEOUT_SECONDS = 30
+VALID_STATUSES = frozenset({'INFO', 'ERROR', 'TIMEOUT'})
 
 
 def connect(db):
@@ -26,19 +27,57 @@ def init_db(db):
         conn.execute('CREATE TABLE IF NOT EXISTS records (id TEXT, status TEXT, message TEXT)')
 
 
+class MalformedRecord(ValueError):
+    """A nonblank line that is not a valid `ID | STATUS | MESSAGE` record."""
+
+
 def parse_line(line):
-    record_id, status, message = line.strip().split('|')
+    """Parse one line into (id, status, message).
+
+    Returns None for blank lines and raises MalformedRecord for anything invalid.
+    A record must have exactly three `|`-separated fields (a `|` inside the
+    message is therefore rejected); whitespace around each field is trimmed.
+    """
+    stripped = line.strip()
+    if not stripped:
+        return None
+    parts = [part.strip() for part in stripped.split('|')]
+    if len(parts) != 3:
+        raise MalformedRecord(f'expected 3 fields, got {len(parts)}')
+    record_id, status, message = parts
+    if not record_id:
+        raise MalformedRecord('empty ID')
+    if status not in VALID_STATUSES:
+        raise MalformedRecord(f'invalid status {status!r}')
+    if not message:
+        raise MalformedRecord('empty message')
     return record_id, status, message
+
+
+def read_records(path):
+    """Parse a whole file, logging and skipping malformed lines. Returns (records, malformed_count)."""
+    records, malformed = [], 0
+    # utf-8-sig tolerates a BOM written by Windows editors.
+    with open(path, encoding='utf-8-sig') as file:
+        for lineno, line in enumerate(file, start=1):
+            try:
+                record = parse_line(line)
+            except MalformedRecord as exc:
+                malformed += 1
+                logger.warning('%s:%d: skipping malformed record (%s): %r', path, lineno, exc, line.rstrip('\r\n'))
+                continue
+            if record is not None:
+                records.append(record)
+    return records, malformed
 
 
 def process_file(path, db):
     """Ingest one file using its own connection. Never raises: failures are logged and returned."""
     try:
+        # Parse first (concurrently, outside any lock), then write in one short transaction.
+        records, _malformed = read_records(path)
         with closing(connect(db)) as conn, conn:
-            with open(path, encoding='utf-8') as file:
-                for line in file:
-                    record = parse_line(line)
-                    conn.execute('INSERT INTO records VALUES (?, ?, ?)', record)
+            conn.executemany('INSERT INTO records VALUES (?, ?, ?)', records)
         return True
     except (OSError, UnicodeDecodeError, sqlite3.Error) as exc:
         logger.error('Failed to process %s: %s', path, exc)
