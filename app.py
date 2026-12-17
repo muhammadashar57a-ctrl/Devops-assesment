@@ -1,17 +1,28 @@
-"""Recruitment starter: intentional defects; synthetic data only."""
+"""Log ingestion service: load pipe-delimited log files into SQLite and serve a summary API."""
 import argparse
 import glob
 import logging
 import sqlite3
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from pathlib import Path
+
 from flask import Flask, jsonify
 
-logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger('log_ingest')
+
+MAX_WORKERS = 5
+DB_TIMEOUT_SECONDS = 30
+
+
+def connect(db):
+    """Open a new connection. sqlite3 connections must not be shared across threads."""
+    return sqlite3.connect(db, timeout=DB_TIMEOUT_SECONDS)
 
 
 def init_db(db):
-    with sqlite3.connect(db) as conn:
+    # `with conn` only commits/rolls back; `closing` actually releases the connection.
+    with closing(connect(db)) as conn, conn:
         conn.execute('CREATE TABLE IF NOT EXISTS records (id TEXT, status TEXT, message TEXT)')
 
 
@@ -20,20 +31,34 @@ def parse_line(line):
     return record_id, status, message
 
 
-def process_file(path, conn):
-    with open(path, encoding='utf-8') as file:
-        for line in file:
-            record = parse_line(line)
-            conn.execute('INSERT INTO records VALUES (?, ?, ?)', record)
-    conn.commit()
+def process_file(path, db):
+    """Ingest one file using its own connection. Never raises: failures are logged and returned."""
+    try:
+        with closing(connect(db)) as conn, conn:
+            with open(path, encoding='utf-8') as file:
+                for line in file:
+                    record = parse_line(line)
+                    conn.execute('INSERT INTO records VALUES (?, ?, ?)', record)
+        return True
+    except (OSError, UnicodeDecodeError, sqlite3.Error) as exc:
+        logger.error('Failed to process %s: %s', path, exc)
+        return False
 
 
 def ingest(paths, db):
     init_db(db)
-    with sqlite3.connect(db) as conn:
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            for path in paths:
-                pool.submit(process_file, path, conn).result()
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        # Submit everything first so files run concurrently; one failure cannot stop the others.
+        futures = {pool.submit(process_file, path, db): path for path in paths}
+        results = {}
+        for future in as_completed(futures):
+            path = futures[future]
+            try:
+                results[path] = future.result()
+            except Exception:  # defensive: process_file is not expected to raise
+                logger.exception('Unexpected error processing %s', path)
+                results[path] = False
+    return results
 
 
 def create_app(db):
@@ -47,6 +72,7 @@ def create_app(db):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s [%(threadName)s] %(message)s')
     parser = argparse.ArgumentParser()
     parser.add_argument('command', choices=['ingest', 'serve'])
     parser.add_argument('--db', default='results.db')
